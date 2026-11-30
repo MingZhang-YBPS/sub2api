@@ -29,6 +29,70 @@ func (e *KiroUpstreamException) Error() string {
 // KiroContentLengthExceededException 表示输出达到上限：按 stop_reason max_tokens 正常收尾，不当失败。
 const KiroContentLengthExceededException = "ContentLengthExceededException"
 
+// KiroModelRefusalException 是本地合成的异常类型：上游在 metadataEvent 里以
+// stopDetails.refusal 拒绝继续本次对话（如 category=REASONING_EXTRACTION）。
+// 上游没有下发 exception 帧，这类拒绝以前按 end_turn 正常收尾，客户端只看到一段
+// 思考、没有正文和工具调用，也不会重试。改为按上游失败返回：已有输出时以流内错误
+// 收尾（Codex 收到 response.failed 后自动重试），输出开始前直接回错误、不换号。
+// 同一内容重发通常能通过，所以不对账号做任何处理。
+const KiroModelRefusalException = "ModelRefusalException"
+
+// upstreamRefusalFromEvent 返回事件里的上游拒绝；不是拒绝时返回 nil。
+// metadataEvent 载荷形如 {"stopDetails":{"refusal":{"category":...,"explanation":...}},"stopReason":...}，
+// 也兼容外层再包一层 {"metadataEvent":{...}}。
+func upstreamRefusalFromEvent(event map[string]any, rawPayload []byte) *KiroUpstreamException {
+	if event == nil {
+		return nil
+	}
+	refusal := refusalDetails(event)
+	if refusal == nil {
+		for _, key := range []string{"metadataEvent", "messageMetadataEvent"} {
+			if nested, ok := event[key].(map[string]any); ok {
+				if refusal = refusalDetails(nested); refusal != nil {
+					break
+				}
+			}
+		}
+	}
+	if refusal == nil {
+		return nil
+	}
+	category := exceptionPayloadString(refusal, "category", "type")
+	if category == "" {
+		category = "UNSPECIFIED"
+	}
+	message := "upstream model refused to continue this conversation (" + category + ")"
+	if explanation := exceptionPayloadString(refusal, "explanation", "message"); explanation != "" {
+		message += ": " + explanation
+	}
+	payload := rawPayload
+	if len(payload) > kiroUpstreamExceptionPayloadLimit {
+		payload = payload[:kiroUpstreamExceptionPayloadLimit]
+	}
+	return &KiroUpstreamException{
+		Type:    KiroModelRefusalException,
+		Message: message,
+		Payload: append([]byte(nil), payload...),
+	}
+}
+
+func refusalDetails(m map[string]any) map[string]any {
+	details, ok := m["stopDetails"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	refusal, ok := details["refusal"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	return refusal
+}
+
+// IsKiroModelRefusal 判断异常是否为上游拒绝继续对话（见 KiroModelRefusalException）。
+func IsKiroModelRefusal(exc *KiroUpstreamException) bool {
+	return exc != nil && exc.Type == KiroModelRefusalException
+}
+
 const kiroUpstreamExceptionPayloadLimit = 4096
 
 // upstreamExceptionFromFrame 返回帧携带的上游失败；普通事件帧返回 nil。

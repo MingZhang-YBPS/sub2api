@@ -1378,6 +1378,23 @@ func StreamEventStreamAsAnthropicWithContext(ctx context.Context, body io.Reader
 		}
 	}
 
+	// withPartialUsage 给流内失败附上截至此刻的用量：只在已向客户端输出后才有
+	// （输出开始前调用方按 HTTP 错误处理，不记账）。
+	withPartialUsage := func(exc *KiroUpstreamException) *KiroUpstreamException {
+		if messageStartSent {
+			partial := usage
+			if est := requestCtx.TokenizerAlgorithm.CountTokens(outputTextBuf.String()); est > partial.OutputTokens {
+				partial.OutputTokens = est
+			}
+			if requestCtx.CacheEmulationUsage != nil {
+				partial = mergeKiroCacheEmulationUsage(partial, requestCtx.CacheEmulationUsage)
+			}
+			partial.TotalTokens = partial.InputTokens + partial.OutputTokens + partial.CacheReadInputTokens + partial.CacheCreationInputTokens
+			exc.PartialUsage = &partial
+		}
+		return exc
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -1403,18 +1420,7 @@ func StreamEventStreamAsAnthropicWithContext(ctx context.Context, body io.Reader
 			// 其余上游失败原样返回。message_start 是惰性发送的，首个输出之前失败时
 			// 客户端还没收到任何字节，调用方可以按 HTTP 错误处理（换号或回 4xx）。
 			// 已有输出时附上截至此刻的用量（含已收到的 credits），调用方按流中断记账。
-			if messageStartSent {
-				partial := usage
-				if est := requestCtx.TokenizerAlgorithm.CountTokens(outputTextBuf.String()); est > partial.OutputTokens {
-					partial.OutputTokens = est
-				}
-				if requestCtx.CacheEmulationUsage != nil {
-					partial = mergeKiroCacheEmulationUsage(partial, requestCtx.CacheEmulationUsage)
-				}
-				partial.TotalTokens = partial.InputTokens + partial.OutputTokens + partial.CacheReadInputTokens + partial.CacheCreationInputTokens
-				exc.PartialUsage = &partial
-			}
-			return nil, exc
+			return nil, withPartialUsage(exc)
 		}
 		if msg == nil || len(msg.Payload) == 0 {
 			continue
@@ -1456,6 +1462,11 @@ func StreamEventStreamAsAnthropicWithContext(ctx context.Context, body io.Reader
 			if err := applySemanticEvent(&semanticEvents[i]); err != nil {
 				return nil, err
 			}
+		}
+		// 上游以 stopDetails.refusal 拒绝继续：按上游失败返回（见 KiroModelRefusalException），
+		// 不再按白名单之外的 stopReason 忽略后以 end_turn 收尾。
+		if exc := upstreamRefusalFromEvent(event, msg.Payload); exc != nil {
+			return nil, withPartialUsage(exc)
 		}
 	}
 
@@ -3303,6 +3314,9 @@ func parseEventStream(body io.Reader, alg anthropictokenizer.Algorithm) (string,
 		var trailing any
 		if err := decoder.Decode(&trailing); err != io.EOF {
 			continue
+		}
+		if exc := upstreamRefusalFromEvent(event, msg.Payload); exc != nil {
+			return "", nil, usage, stopReason, signals, exc
 		}
 		if sr := readStopReason(event); sr != "" {
 			stopReason = sr

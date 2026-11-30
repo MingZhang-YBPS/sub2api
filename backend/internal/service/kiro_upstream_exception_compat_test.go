@@ -257,3 +257,110 @@ func TestKiroCompatStreamExceptionAfterOutputRecordsPartialUsage(t *testing.T) {
 		})
 	}
 }
+
+// kiroRefusalFrame 模拟线上抓到的拒绝帧：metadataEvent 里带 stopDetails.refusal。
+func kiroRefusalFrame(t *testing.T) []byte {
+	t.Helper()
+	return buildKiroEventStreamFrame(t, "metadataEvent", map[string]any{
+		"stopDetails": map[string]any{
+			"refusal": map[string]any{
+				"category":    "REASONING_EXTRACTION",
+				"explanation": "The selected model cannot continue this conversation.",
+			},
+		},
+		"stopReason": "CONTENT_FILTERED",
+	})
+}
+
+// responsesFailedEvent 返回 SSE 里 response.failed 事件的 data。
+func responsesFailedEvent(t *testing.T, body string) string {
+	t.Helper()
+	marker := "event: response.failed\ndata: "
+	i := strings.Index(body, marker)
+	require.GreaterOrEqual(t, i, 0, "want a response.failed event, got: %s", body)
+	rest := body[i+len(marker):]
+	if j := strings.Index(rest, "\n"); j >= 0 {
+		rest = rest[:j]
+	}
+	return rest
+}
+
+// 已有输出后上游拒绝：Responses 必须以 response.failed 收尾，且错误码不能落在 Codex 的
+// 终止类错误码里（quota / cyber_policy / invalid_prompt 等），Codex 才会自动重试。
+// 不换号、不冷却账号，并记录截至此刻的用量。
+func TestKiroResponsesStreamRefusalAfterOutputEndsWithRetryableFailure(t *testing.T) {
+	result, err, rec, cooldown, upstream := forwardKiroCompatWithUpstreamFrames(t, "responses", true,
+		buildKiroEventStreamFrame(t, "assistantResponseEvent", map[string]any{
+			"assistantResponseEvent": map[string]any{"content": "partial"},
+		}),
+		buildKiroEventStreamFrame(t, "meteringEvent", map[string]any{"meteringEvent": map[string]any{"usage": 1.5}}),
+		kiroRefusalFrame(t),
+	)
+	require.Error(t, err)
+	var failoverErr *UpstreamFailoverError
+	require.NotErrorAs(t, err, &failoverErr, "output already reached the client; must not fail over")
+	var exc *kiropkg.KiroUpstreamException
+	require.ErrorAs(t, err, &exc)
+	require.True(t, kiropkg.IsKiroModelRefusal(exc))
+
+	body := rec.Body.String()
+	require.Contains(t, body, "partial")
+	require.NotContains(t, body, "response.completed", "a refused turn must not look like a normal completion")
+	failed := responsesFailedEvent(t, body)
+	code := gjson.Get(failed, "response.error.code").String()
+	require.NotEmpty(t, code)
+	for _, terminal := range []string{"insufficient_quota", "credit_balance_exhausted", "usage_not_included", "cyber_policy",
+		"bio_policy", "misalignment_policy_violation", "invalid_prompt", "context_length_exceeded",
+		"organization_spend_limit_exceeded", "project_spend_limit_exceeded"} {
+		require.NotEqual(t, terminal, code, "Codex treats %q as terminal and will not retry", terminal)
+	}
+	require.Contains(t, gjson.Get(failed, "response.error.message").String(), "REASONING_EXTRACTION")
+
+	require.NotNil(t, result, "usage produced before the refusal must be recorded")
+	require.InDelta(t, 1.5, result.Usage.KiroCredits, 1e-9)
+	require.Empty(t, cooldown.mark429Keys, "a refusal must not cool the account down")
+	require.Len(t, upstream.requests, 1)
+}
+
+// 输出开始前上游拒绝：直接回 502 和明确文案（客户端按可重试错误重发），不换号、不冷却、不计费。
+func TestKiroCompatRefusalBeforeOutputDoesNotFailOver(t *testing.T) {
+	for _, endpoint := range []string{"chat_completions", "responses"} {
+		for _, stream := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/stream=%v", endpoint, stream), func(t *testing.T) {
+				result, err, rec, cooldown, upstream := forwardKiroCompatWithUpstreamFrames(t, endpoint, stream, kiroRefusalFrame(t))
+				require.Error(t, err)
+				require.Nil(t, result, "a refused request must not be billed")
+				var failoverErr *UpstreamFailoverError
+				require.NotErrorAs(t, err, &failoverErr, "a refusal targets the conversation, not the account")
+				require.Equal(t, http.StatusBadGateway, rec.Code)
+				require.Contains(t, rec.Header().Get("Content-Type"), "application/json")
+				require.Equal(t, kiroModelRefusalClientMessage, gjson.Get(rec.Body.String(), "error.message").String())
+				require.Empty(t, cooldown.mark429Keys)
+				require.Len(t, upstream.requests, 1)
+			})
+		}
+	}
+}
+
+// /v1/messages（Claude Code）同样：输出前拒绝直接回错误，不换号。
+func TestForwardKiroMessagesRefusalBeforeOutputDoesNotFailOver(t *testing.T) {
+	for _, stream := range []bool{true, false} {
+		result, err, rec, upstream := forwardKiroWithUpstreamFrames(t, stream, kiroRefusalFrame(t))
+		require.Error(t, err, "stream=%v", stream)
+		require.Nil(t, result)
+		var failoverErr *UpstreamFailoverError
+		require.NotErrorAs(t, err, &failoverErr)
+		require.Equal(t, http.StatusBadGateway, rec.Code)
+		require.Equal(t, kiroModelRefusalClientMessage, gjson.Get(rec.Body.String(), "error.message").String())
+		require.Len(t, upstream.requests, 1)
+	}
+}
+
+func TestKiroUpstreamExceptionStatusRefusalIsServerError(t *testing.T) {
+	exc := &kiropkg.KiroUpstreamException{
+		Type:    kiropkg.KiroModelRefusalException,
+		Message: "upstream model refused (REASONING_EXTRACTION): usage limit reached quota exceeded too many requests",
+	}
+	require.Equal(t, http.StatusInternalServerError, kiroUpstreamExceptionStatus(exc),
+		"refusal wording must never be mistaken for quota or throttling")
+}

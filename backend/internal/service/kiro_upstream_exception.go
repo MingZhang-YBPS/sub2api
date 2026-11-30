@@ -43,6 +43,10 @@ const kiroOverageLimitExceededCode = "OVERAGE_REQUEST_LIMIT_EXCEEDED"
 // "quota exceeded"、"usage limit reached" 等）可能只针对本次请求，而换号会把同一请求发给下一个
 // 账号：按 402 停到月底会让一个请求停掉一串账号，所以按 429 冷却几分钟再换号。
 func kiroUpstreamExceptionStatus(exc *kiropkg.KiroUpstreamException) int {
+	if kiropkg.IsKiroModelRefusal(exc) {
+		// 拒绝说明文字里可能出现像额度/限流的措辞，固定按 500 处理，避免误判成 402/429 动账号。
+		return http.StatusInternalServerError
+	}
 	typ := strings.ToLower(exc.Type)
 	raw := exc.Type + " " + exc.Message + " " + string(exc.Payload)
 	text := strings.ToLower(raw)
@@ -91,6 +95,9 @@ func kiroUpstreamExceptionResponse(exc *kiropkg.KiroUpstreamException, header ht
 // handleKiroUpstreamException 处理首个输出之前的流内失败，返回值同 handleKiroHTTPError
 // （可换号时为 *UpstreamFailoverError，否则已用 writeError 按入口协议写好错误响应）。
 func (s *GatewayService) handleKiroUpstreamException(ctx context.Context, c *gin.Context, account *Account, mappedModel string, requestBody []byte, exc *kiropkg.KiroUpstreamException, header http.Header, writeError kiroClientErrorWriter) error {
+	if kiropkg.IsKiroModelRefusal(exc) {
+		return s.handleKiroModelRefusalBeforeOutput(c, account, exc, header, writeError)
+	}
 	resp := kiroUpstreamExceptionResponse(exc, header)
 	defer func() { _ = resp.Body.Close() }()
 	// 流式处理已设好 SSE 响应头（尚未写出）；直接回 JSON 错误时去掉，
@@ -113,6 +120,37 @@ func (s *GatewayService) handleKiroUpstreamException(ctx context.Context, c *gin
 		return s.handleKiroUpstreamQuotaException(ctx, c, account, resp)
 	}
 	return s.handleKiroHTTPErrorWith(ctx, resp, c, account, mappedModel, requestBody, writeError)
+}
+
+// kiroModelRefusalClientMessage 是上游拒绝继续对话时给客户端的文案。
+const kiroModelRefusalClientMessage = "Upstream model refused to continue this conversation. Retrying usually succeeds; if it keeps happening, start a new conversation."
+
+// handleKiroModelRefusalBeforeOutput 处理输出开始前的上游拒绝（见 kiropkg.KiroModelRefusalException）。
+// 拒绝针对的是本次对话内容而不是账号：不换号、不冷却、不触发账号错误规则，直接按
+// 上游 5xx 回给客户端（各入口映射为 502），客户端按可重试错误重发。
+func (s *GatewayService) handleKiroModelRefusalBeforeOutput(c *gin.Context, account *Account, exc *kiropkg.KiroUpstreamException, header http.Header, writeError kiroClientErrorWriter) error {
+	if c != nil && c.Writer != nil && !c.Writer.Written() {
+		for _, h := range []string{"Content-Type", "Cache-Control", "Connection", "X-Accel-Buffering"} {
+			c.Writer.Header().Del(h)
+		}
+	}
+	upstreamMsg := truncateString(sanitizeUpstreamErrorMessage(exc.Message), 500)
+	if c != nil {
+		setOpsUpstreamError(c, http.StatusInternalServerError, upstreamMsg, "")
+		if account != nil {
+			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+				Platform:           account.Platform,
+				AccountID:          account.ID,
+				AccountName:        account.Name,
+				UpstreamStatusCode: http.StatusInternalServerError,
+				UpstreamRequestID:  buildKiroRequestID(&http.Response{Header: header}),
+				Kind:               "http_error",
+				Message:            upstreamMsg,
+			})
+		}
+		writeError(c, http.StatusInternalServerError, kiroModelRefusalClientMessage)
+	}
+	return fmt.Errorf("kiro upstream refusal before output: %w", exc)
 }
 
 // handleKiroStreamErrorEvent 处理流式转换返回的 error 事件，Messages / Chat Completions /
