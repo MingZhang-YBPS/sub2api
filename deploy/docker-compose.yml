@@ -38,6 +38,7 @@ services:
       # in config.yaml.
       # - ./codex-instructions.md.tmpl:/app/data/codex-instructions.md.tmpl:ro
     environment:
+      - KIRO_UPSTREAM_TRACE=1
       # =======================================================================
       # Auto Setup (REQUIRED for Docker deployment)
       # =======================================================================
