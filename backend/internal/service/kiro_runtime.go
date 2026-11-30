@@ -277,6 +277,7 @@ func (s *GatewayService) forwardKiroMessages(ctx context.Context, c *gin.Context
 	if err != nil {
 		var exc *kiropkg.KiroUpstreamException
 		if errors.As(err, &exc) {
+			exc = escalateKiroRefusal(defaultKiroRefusalTracker, requestCtx.ConversationID, exc)
 			// 上游在流里报了失败：还没写响应，按 Kiro 直接回对应 HTTP 错误处理（换号或回 4xx），不计费。
 			logKiroUpstreamException(ctx, account, mappedModel, originalModel, exc, false)
 			return nil, s.handleKiroUpstreamException(ctx, c, account, mappedModel, body, exc, resp.Header, writeKiroMessagesError)
@@ -290,6 +291,7 @@ func (s *GatewayService) forwardKiroMessages(ctx context.Context, c *gin.Context
 		})
 		return nil, err
 	}
+	defaultKiroRefusalTracker.recordSuccess(requestCtx.ConversationID)
 	s.recordKiroPromptCache(account, requestCtx, parseResult.OutputEstimate)
 	logKiroOutputEstimate(ctx, account, mappedModel, requestCtx, parseResult.OutputEstimate)
 	if parseResult.NoOutput {
@@ -397,6 +399,8 @@ func (s *GatewayService) openKiroAnthropicStreamResponse(ctx context.Context, ac
 		if streamErr != nil {
 			var exc *kiropkg.KiroUpstreamException
 			if errors.As(streamErr, &exc) {
+				// 同一对话连续被拒达到阈值时升级为不可重试（见 kiro_refusal_tracker.go）。
+				exc = escalateKiroRefusal(defaultKiroRefusalTracker, requestCtx.ConversationID, exc)
 				// 上游在流里报了失败：以 SSE error 收尾（不计费）。输出开始前，调用方据事件里的
 				// 原始异常按对应 HTTP 错误处理（见 forwardKiroMessages）。
 				logKiroUpstreamException(upstreamCtx, account, mappedModel, requestModel, exc, out.n > 0)
@@ -409,6 +413,7 @@ func (s *GatewayService) openKiroAnthropicStreamResponse(ctx context.Context, ac
 			_ = pw.CloseWithError(streamErr)
 			return
 		}
+		defaultKiroRefusalTracker.recordSuccess(requestCtx.ConversationID)
 		if streamResult != nil {
 			s.recordKiroPromptCache(account, requestCtx, streamResult.OutputEstimate)
 			logKiroOutputEstimate(upstreamCtx, account, mappedModel, requestCtx, streamResult.OutputEstimate)
@@ -464,6 +469,7 @@ func (s *GatewayService) executeKiroUpstreamWithParsed(ctx context.Context, acco
 		}
 		payload := buildResult.Payload
 		requestCtx = buildResult.Context
+		requestCtx.ConversationID = gjson.GetBytes(payload, "conversationState.conversationId").String()
 		logKiroStatelessReplay(account, buildResult.Payload)
 
 		for attempt := 0; attempt <= maxRetries; attempt++ {
@@ -567,6 +573,7 @@ func (s *GatewayService) executeKiroUpstreamWithParsed(ctx context.Context, acco
 						}
 						payload = buildResult.Payload
 						requestCtx = buildResult.Context
+						requestCtx.ConversationID = gjson.GetBytes(payload, "conversationState.conversationId").String()
 						logKiroStatelessReplay(account, buildResult.Payload)
 						if sleepErr := sleepKiroRetry(ctx, attempt); sleepErr != nil {
 							return nil, requestCtx, sleepErr

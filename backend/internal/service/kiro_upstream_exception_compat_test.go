@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	kiropkg "github.com/Wei-Shaw/sub2api/internal/pkg/kiro"
@@ -259,7 +260,14 @@ func TestKiroCompatStreamExceptionAfterOutputRecordsPartialUsage(t *testing.T) {
 }
 
 // kiroRefusalFrame 模拟线上抓到的拒绝帧：metadataEvent 里带 stopDetails.refusal。
+// 每次调用都清零连续拒绝计数，让单次拒绝的用例互不影响；测升级的用例用 kiroRefusalFrameKeepCount。
 func kiroRefusalFrame(t *testing.T) []byte {
+	t.Helper()
+	defaultKiroRefusalTracker.reset()
+	return kiroRefusalFrameKeepCount(t)
+}
+
+func kiroRefusalFrameKeepCount(t *testing.T) []byte {
 	t.Helper()
 	return buildKiroEventStreamFrame(t, "metadataEvent", map[string]any{
 		"stopDetails": map[string]any{
@@ -363,4 +371,121 @@ func TestKiroUpstreamExceptionStatusRefusalIsServerError(t *testing.T) {
 	}
 	require.Equal(t, http.StatusInternalServerError, kiroUpstreamExceptionStatus(exc),
 		"refusal wording must never be mistaken for quota or throttling")
+}
+
+func kiroRefusalAfterOutputFrames(t *testing.T) [][]byte {
+	t.Helper()
+	return [][]byte{
+		buildKiroEventStreamFrame(t, "assistantResponseEvent", map[string]any{
+			"assistantResponseEvent": map[string]any{"content": "partial"},
+		}),
+		kiroRefusalFrameKeepCount(t),
+	}
+}
+
+func kiroSuccessFrames(t *testing.T) [][]byte {
+	t.Helper()
+	return [][]byte{
+		buildKiroEventStreamFrame(t, "assistantResponseEvent", map[string]any{
+			"assistantResponseEvent": map[string]any{"content": "ok"},
+		}),
+		buildKiroEventStreamFrame(t, "metadataEvent", map[string]any{"stopReason": "END_TURN"}),
+	}
+}
+
+// 同一对话连续被拒：前两次按可重试（api_error），第三次升级为 invalid_prompt（Codex 不再重试并展示文案）；
+// 之后同一对话再被拒也直接不可重试，成功一次后计数清零，恢复为可重试。
+func TestKiroResponsesRefusalEscalatesAfterConsecutiveRefusals(t *testing.T) {
+	defaultKiroRefusalTracker.reset()
+	t.Cleanup(defaultKiroRefusalTracker.reset)
+
+	failedCode := func() string {
+		t.Helper()
+		_, err, rec, cooldown, _ := forwardKiroCompatWithUpstreamFrames(t, "responses", true, kiroRefusalAfterOutputFrames(t)...)
+		require.Error(t, err)
+		require.Empty(t, cooldown.mark429Keys)
+		return gjson.Get(responsesFailedEvent(t, rec.Body.String()), "response.error.code").String()
+	}
+
+	require.Equal(t, "api_error", failedCode(), "1st refusal is retryable")
+	require.Equal(t, "api_error", failedCode(), "2nd refusal is retryable")
+
+	_, err, rec, _, _ := forwardKiroCompatWithUpstreamFrames(t, "responses", true, kiroRefusalAfterOutputFrames(t)...)
+	require.Error(t, err)
+	failed := responsesFailedEvent(t, rec.Body.String())
+	require.Equal(t, "invalid_prompt", gjson.Get(failed, "response.error.code").String(), "3rd refusal must stop Codex retries")
+	require.Equal(t, kiroModelRefusalPersistentClientMessage, gjson.Get(failed, "response.error.message").String())
+	var exc *kiropkg.KiroUpstreamException
+	require.ErrorAs(t, err, &exc)
+	require.True(t, kiropkg.IsKiroModelRefusalPersistent(exc))
+
+	require.Equal(t, "invalid_prompt", failedCode(), "the conversation stays non-retryable until it succeeds")
+
+	result, err, _, _, _ := forwardKiroCompatWithUpstreamFrames(t, "responses", true, kiroSuccessFrames(t)...)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, "api_error", failedCode(), "a success resets the count")
+}
+
+// 输出开始前连续被拒（线上多见：只有思考、还没写出任何字节就被拒）：前两次 502（可重试），
+// 第三次 400 + 新开会话的文案（Codex 按 InvalidRequest 不再重试）。
+func TestKiroResponsesRefusalBeforeOutputEscalatesTo400(t *testing.T) {
+	t.Cleanup(defaultKiroRefusalTracker.reset)
+	for _, stream := range []bool{true, false} {
+		defaultKiroRefusalTracker.reset()
+		for i, want := range []int{http.StatusBadGateway, http.StatusBadGateway, http.StatusBadRequest} {
+			result, err, rec, cooldown, upstream := forwardKiroCompatWithUpstreamFrames(t, "responses", stream,
+				buildKiroEventStreamFrame(t, "reasoningContentEvent", map[string]any{"text": "thinking"}),
+				kiroRefusalFrameKeepCount(t))
+			require.Error(t, err)
+			require.Nil(t, result)
+			var failoverErr *UpstreamFailoverError
+			require.NotErrorAs(t, err, &failoverErr)
+			require.Equal(t, want, rec.Code, "stream=%v attempt %d", stream, i+1)
+			require.Empty(t, cooldown.mark429Keys)
+			require.Len(t, upstream.requests, 1)
+			if want == http.StatusBadRequest {
+				require.Equal(t, kiroModelRefusalPersistentClientMessage, gjson.Get(rec.Body.String(), "error.message").String())
+			}
+		}
+	}
+}
+
+func TestKiroUpstreamExceptionStatusPersistentRefusalIs400(t *testing.T) {
+	exc := &kiropkg.KiroUpstreamException{Type: kiropkg.KiroModelRefusalPersistentException, Message: "refused"}
+	require.Equal(t, http.StatusBadRequest, kiroUpstreamExceptionStatus(exc))
+	require.True(t, kiropkg.IsKiroModelRefusal(exc))
+}
+
+func TestKiroRefusalTracker(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	tr := newKiroRefusalTracker()
+	tr.now = func() time.Time { return now }
+
+	require.Zero(t, tr.recordRefusal(""), "no conversation id: not tracked")
+	require.Equal(t, 1, tr.recordRefusal("c1"))
+	require.Equal(t, 2, tr.recordRefusal("c1"))
+	require.Equal(t, 1, tr.recordRefusal("c2"), "conversations are counted separately")
+	tr.recordSuccess("c1")
+	require.Equal(t, 1, tr.recordRefusal("c1"), "success resets")
+	now = now.Add(kiroRefusalTrackerTTL + time.Minute)
+	require.Equal(t, 1, tr.recordRefusal("c1"), "stale count expires")
+}
+
+func TestEscalateKiroRefusal(t *testing.T) {
+	tr := newKiroRefusalTracker()
+	refusal := func() *kiropkg.KiroUpstreamException {
+		return &kiropkg.KiroUpstreamException{Type: kiropkg.KiroModelRefusalException, Message: "refused"}
+	}
+	other := &kiropkg.KiroUpstreamException{Type: "InternalServerException"}
+	require.Same(t, other, escalateKiroRefusal(tr, "c", other), "non-refusal exceptions pass through")
+
+	require.Equal(t, kiropkg.KiroModelRefusalException, escalateKiroRefusal(tr, "c", refusal()).Type)
+	require.Equal(t, kiropkg.KiroModelRefusalException, escalateKiroRefusal(tr, "c", refusal()).Type)
+	third := escalateKiroRefusal(tr, "c", refusal())
+	require.Equal(t, kiropkg.KiroModelRefusalPersistentException, third.Type)
+	require.Contains(t, third.Message, "3 times in a row")
+
+	t.Setenv("SUB2API_KIRO_REFUSAL_PERSISTENT_AFTER", "0")
+	require.Equal(t, kiropkg.KiroModelRefusalException, escalateKiroRefusal(tr, "c", refusal()).Type, "0 disables escalation")
 }

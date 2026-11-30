@@ -13,6 +13,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	kiropkg "github.com/Wei-Shaw/sub2api/internal/pkg/kiro"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -253,6 +254,11 @@ func writeAnthropicCompatResponsesStreamFailure(c *gin.Context, state *apicompat
 	if responseID == "" {
 		responseID = "resp_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	}
+	errCode, errMessage := failure.errType, failure.message
+	if kiropkg.IsKiroModelRefusalPersistent(failure.kiroException()) {
+		// Codex 把 invalid_prompt 当作不可重试的请求错误并展示文案；其它错误码都会被退避重试。
+		errCode, errMessage = "invalid_prompt", kiroModelRefusalPersistentClientMessage
+	}
 	evt := apicompat.ResponsesStreamEvent{
 		Type:           "response.failed",
 		SequenceNumber: state.SequenceNumber,
@@ -263,7 +269,7 @@ func writeAnthropicCompatResponsesStreamFailure(c *gin.Context, state *apicompat
 			Model:     state.Model,
 			Status:    "failed",
 			Output:    []apicompat.ResponsesOutput{},
-			Error:     &apicompat.ResponsesError{Code: failure.errType, Message: failure.message},
+			Error:     &apicompat.ResponsesError{Code: errCode, Message: errMessage},
 		},
 	}
 	state.SequenceNumber++

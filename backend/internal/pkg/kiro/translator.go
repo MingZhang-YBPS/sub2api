@@ -134,6 +134,9 @@ type KiroRequestContext struct {
 	PromptCache KiroPromptCacheHint
 	// UpstreamSentAt 是本次请求实际发往 Kiro 的时刻，Kiro 缓存 5 分钟有效期从这里算。
 	UpstreamSentAt time.Time
+	// ConversationID 是本次发往 Kiro 的 conversationState.conversationId（同一客户端会话内稳定），
+	// 用于统计同一对话连续被上游拒绝的次数；为空时不统计。
+	ConversationID string
 }
 
 type KiroBuildResult struct {

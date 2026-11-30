@@ -88,9 +88,19 @@ func refusalDetails(m map[string]any) map[string]any {
 	return refusal
 }
 
-// IsKiroModelRefusal 判断异常是否为上游拒绝继续对话（见 KiroModelRefusalException）。
+// IsKiroModelRefusal 判断异常是否为上游拒绝继续对话（见 KiroModelRefusalException），
+// 含连续拒绝后升级的 KiroModelRefusalPersistentException。
 func IsKiroModelRefusal(exc *KiroUpstreamException) bool {
-	return exc != nil && exc.Type == KiroModelRefusalException
+	return exc != nil && (exc.Type == KiroModelRefusalException || exc.Type == KiroModelRefusalPersistentException)
+}
+
+// KiroModelRefusalPersistentException 表示同一对话已连续被上游拒绝多次（调用方统计后升级）。
+// 这时重试基本不会成功，只会继续消耗额度：按不可重试的请求错误返回，提示用户新开会话。
+const KiroModelRefusalPersistentException = "ModelRefusalPersistentException"
+
+// IsKiroModelRefusalPersistent 判断异常是否为连续拒绝后的不可重试拒绝。
+func IsKiroModelRefusalPersistent(exc *KiroUpstreamException) bool {
+	return exc != nil && exc.Type == KiroModelRefusalPersistentException
 }
 
 const kiroUpstreamExceptionPayloadLimit = 4096
