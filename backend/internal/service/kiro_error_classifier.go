@@ -28,6 +28,7 @@ const (
 	// CONTENT_LENGTH_EXCEEDS_THRESHOLD，整体超限报 "Input is too long"。
 	kiroErrorBadRequestContextLength = "bad_request_context_length"
 	kiroErrorBadRequestUnknown       = "bad_request_unknown"
+	kiroErrorBadRequestRefusal       = "bad_request_refusal"
 	kiroErrorRefreshTokenInvalid     = "refresh_token_invalid"
 
 	kiroQuotaStateNormal           = "normal"
@@ -108,6 +109,9 @@ func classifyKiroError(err error) kiroErrorClassification {
 
 func classifyKiroBadRequest(trimmed, lower string) kiroErrorClassification {
 	switch {
+	case strings.Contains(lower, "kirorefusal"):
+		// 流内拒答（metadataEvent.stopDetails.refusal）合成的错误体，__type 为 kiropkg.KiroRefusalException。
+		return kiroErrorClassification{Category: kiroErrorBadRequestRefusal, StatusCode: http.StatusBadRequest, Message: trimmed}
 	case looksLikeKiroContextLengthError(lower):
 		return kiroErrorClassification{Category: kiroErrorBadRequestContextLength, StatusCode: http.StatusBadRequest, Message: trimmed}
 	case looksLikeKiroBadRequestSchemaError(lower):

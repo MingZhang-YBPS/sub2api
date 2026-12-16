@@ -83,3 +83,56 @@ func exceptionPayloadString(m map[string]any, keys ...string) string {
 	}
 	return ""
 }
+
+// KiroRefusalException 是上游拒答且没有任何输出时合成的失败类型。
+//
+// Kiro 拒答不发 exception 帧，而是在 metadataEvent 里带 stopDetails.refusal
+// （category 如 REASONING_EXTRACTION、CYBER，explanation 是给用户的说明），
+// 之后正常结束流。以前这种回复被当成空的正常回复，客户端只看到一条空消息。
+// 拒答针对的是整段对话，换号重试结果相同，调用方按 400 把 explanation 回给客户端。
+const KiroRefusalException = "KiroRefusal"
+
+const kiroRefusalDefaultMessage = "The model declined to continue this conversation. Start a new conversation, or rewind to an earlier point and try a different approach."
+
+// kiroRefusal 是 metadataEvent.stopDetails.refusal 的内容。
+type kiroRefusal struct {
+	Category    string
+	Explanation string
+}
+
+// refusalFromMetadataEvent 从 metadataEvent 里取出 stopDetails.refusal；不是拒答时返回 nil。
+func refusalFromMetadataEvent(eventType string, event map[string]any) *kiroRefusal {
+	if eventType != "metadataEvent" && eventType != "messageMetadataEvent" {
+		return nil
+	}
+	stopDetails, ok := nestedEvent(event, eventType)["stopDetails"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	refusal, ok := stopDetails["refusal"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	return &kiroRefusal{
+		Category:    strings.TrimSpace(getString(refusal, "category")),
+		Explanation: strings.TrimSpace(getString(refusal, "explanation")),
+	}
+}
+
+// exception 把拒答转成 KiroUpstreamException，载荷与 Kiro 错误体同构（message / reason）。
+func (r *kiroRefusal) exception() *KiroUpstreamException {
+	message := r.Explanation
+	if message == "" {
+		message = kiroRefusalDefaultMessage
+	}
+	body := map[string]any{"message": message, "reason": "REFUSAL"}
+	if r.Category != "" {
+		body["category"] = r.Category
+	}
+	payload, _ := json.Marshal(body)
+	return &KiroUpstreamException{
+		Type:    KiroRefusalException,
+		Message: message,
+		Payload: payload,
+	}
+}

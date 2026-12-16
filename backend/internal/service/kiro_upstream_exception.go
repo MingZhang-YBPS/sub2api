@@ -47,6 +47,9 @@ func kiroUpstreamExceptionStatus(exc *kiropkg.KiroUpstreamException) int {
 	raw := exc.Type + " " + exc.Message + " " + string(exc.Payload)
 	text := strings.ToLower(raw)
 	switch {
+	case exc.Type == kiropkg.KiroRefusalException:
+		// 拒答针对整段对话，换号结果相同，按 400 直接回给客户端。
+		return http.StatusBadRequest
 	case looksLikeKiroMonthlyRequestCountError(raw) || strings.Contains(raw, kiroOverageLimitExceededCode):
 		return http.StatusPaymentRequired
 	case strings.Contains(typ, "throttl") || strings.Contains(text, "too many requests") || strings.Contains(text, "rate exceeded"):

@@ -668,6 +668,10 @@ func ParseNonStreamingEventStreamWithContext(body io.Reader, model string, reque
 	if err != nil {
 		return nil, err
 	}
+	if signals.Refusal != nil && strings.TrimSpace(content) == "" && len(toolUses) == 0 {
+		// 上游拒答且没有任何输出：按上游失败返回，见 KiroRefusalException。
+		return nil, signals.Refusal.exception()
+	}
 	var outputEstimate KiroOutputEstimate
 	// usage 终值的取舍规则见 kiroUsageSignals。
 	if signals.HasContextUsage && !signals.ProviderInputTokens {
@@ -755,6 +759,8 @@ func StreamEventStreamAsAnthropicWithContext(ctx context.Context, body io.Reader
 	var contextTotal *int
 	contextUsagePercentage := 0.0
 	providerInputTokens := false
+	// refusal 是上游在 metadataEvent 里给出的拒答（stopDetails.refusal），见 KiroRefusalException。
+	var refusal *kiroRefusal
 
 	writeEvent := func(event string, data any) error {
 		payload, err := json.Marshal(data)
@@ -1364,6 +1370,9 @@ func StreamEventStreamAsAnthropicWithContext(ctx context.Context, body io.Reader
 			}
 			return processStreamingToolStop(evt.ToolUseID)
 		case kiroSemanticUsage:
+			if r := refusalFromMetadataEvent(evt.SourceEventType, evt.RawEvent); r != nil {
+				refusal = r
+			}
 			if updateUsageFromEvent(&usage, evt.SourceEventType, evt.RawEvent) {
 				providerInputTokens = true
 			}
@@ -1544,6 +1553,11 @@ func StreamEventStreamAsAnthropicWithContext(ctx context.Context, body io.Reader
 	}
 	// message_start 惰性发送：到这里还没发过，说明整个流没有任何输出。
 	noOutput := !messageStartSent
+	if noOutput && refusal != nil {
+		// 上游拒答且什么都没输出：客户端还没收到任何字节，按上游失败返回，
+		// 调用方回 400 并带上拒答说明，而不是给一条空的正常回复。
+		return nil, refusal.exception()
+	}
 	if err := ensureMessageStart(); err != nil {
 		return nil, err
 	}
@@ -2348,7 +2362,7 @@ func processMessages(messages []gjson.Result, modelID, origin string, requestCtx
 				history = append(history, KiroHistoryMessage{UserInputMessage: &userMsg})
 			}
 		case "assistant":
-			assistantMsg := buildAssistantMessageStruct(msg, requestCtx)
+			assistantMsg := buildAssistantMessageStruct(msg, modelID, requestCtx)
 			if last {
 				history = append(history, KiroHistoryMessage{AssistantResponseMessage: &assistantMsg})
 				currentUserMsg = &KiroUserInputMessage{
@@ -3063,7 +3077,18 @@ func kiroDocumentFormat(mediaType string) string {
 	return ""
 }
 
-func buildAssistantMessageStruct(msg gjson.Result, requestCtx *KiroRequestContext) KiroAssistantResponseMessage {
+// buildAssistantMessageStruct 把一条历史 assistant 消息转成 Kiro 格式。
+//
+// 历史里的思考内容（thinking 块，以及正文里的 <thinking> 标签段）怎么回放取决于模型：
+//   - 4.6 之前的模型靠 system prompt 标签让模型在正文里写 <thinking>，回放时原样
+//     拼回正文，与模型当初的输出一致。
+//   - 4.6+（isOutputConfigPathModel）的思考走 reasoningContentEvent，带签名，而 Kiro
+//     历史消息只有纯文本 content，签名无处回传。把推理原文写进 assistant 正文，
+//     Kiro 会判为套取推理（metadataEvent.stopDetails.refusal REASONING_EXTRACTION），
+//     整段对话从此空答。所以这些模型的历史思考直接丢弃，只回放正文和工具调用。
+//     与 41323e40f（4.6+ 不在 system prompt 写 <thinking_mode> 标签）同一思路：
+//     发给 4.6+ 的内容里不出现要求或复述推理过程的文本。
+func buildAssistantMessageStruct(msg gjson.Result, modelID string, requestCtx *KiroRequestContext) KiroAssistantResponseMessage {
 	content := msg.Get("content")
 	var contentBuilder strings.Builder
 	var thinkingBuilder strings.Builder
@@ -3104,7 +3129,7 @@ func buildAssistantMessageStruct(msg gjson.Result, requestCtx *KiroRequestContex
 	}
 
 	finalContent := contentBuilder.String()
-	if thinkingText := thinkingBuilder.String(); thinkingText != "" {
+	if thinkingText := thinkingBuilder.String(); thinkingText != "" && !isOutputConfigPathModel(modelID) {
 		if strings.TrimSpace(finalContent) != "" {
 			finalContent = thinkingStartTag + thinkingText + thinkingEndTag + "\n\n" + finalContent
 		} else {
@@ -3252,6 +3277,8 @@ type kiroUsageSignals struct {
 	ProviderInputTokens    bool
 	// ProviderOutputTokens 表示上游自己给了 output token 数（此时不用 credits 反推）。
 	ProviderOutputTokens bool
+	// Refusal 是上游在 metadataEvent 里给出的拒答，见 KiroRefusalException。
+	Refusal *kiroRefusal
 }
 
 func parseEventStream(body io.Reader, alg anthropictokenizer.Algorithm) (string, []KiroToolUse, Usage, string, kiroUsageSignals, error) {
@@ -3352,6 +3379,9 @@ func parseEventStream(body io.Reader, alg anthropictokenizer.Algorithm) (string,
 				signals.HasContextUsage = true
 			}
 		default:
+			if r := refusalFromMetadataEvent(msg.EventType, event); r != nil {
+				signals.Refusal = r
+			}
 			if updateUsageFromEvent(&usage, msg.EventType, event) {
 				signals.ProviderInputTokens = true
 			}

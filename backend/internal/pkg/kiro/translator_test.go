@@ -2165,7 +2165,7 @@ func TestBuildAssistantMessageStructUsesSpacePlaceholderForToolOnly(t *testing.T
 		]
 	}`)
 
-	result := buildAssistantMessageStruct(msg, nil)
+	result := buildAssistantMessageStruct(msg, "claude-sonnet-4.5", nil)
 	require.Equal(t, " ", result.Content)
 	require.Len(t, result.ToolUses, 1)
 	require.Equal(t, "read_file", result.ToolUses[0].Name)
@@ -2182,7 +2182,7 @@ func TestBuildAssistantMessageStructPreservesThinkingStartingWithApostrophe(t *t
 		]
 	}`)
 
-	result := buildAssistantMessageStruct(msg, nil)
+	result := buildAssistantMessageStruct(msg, "claude-sonnet-4.5", nil)
 	require.Contains(t, result.Content, "<thinking>I should look at the project structure to get a sense of what we're working with.")
 	require.Contains(t, result.Content, "'re working with.</thinking>")
 	require.NotContains(t, result.Content, "\n\n<thinking>'re working with.</thinking>")

@@ -35,6 +35,7 @@ func TestKiroUpstreamExceptionStatus(t *testing.T) {
 		{"access denied stays account-safe", kiropkg.KiroUpstreamException{Type: "AccessDeniedException", Message: "denied"}, http.StatusInternalServerError},
 		{"internal", kiropkg.KiroUpstreamException{Type: "InternalServerException"}, http.StatusInternalServerError},
 		{"unknown", kiropkg.KiroUpstreamException{Type: "UnknownUpstreamError"}, http.StatusInternalServerError},
+		{"refusal is not retried on another account", kiropkg.KiroUpstreamException{Type: kiropkg.KiroRefusalException, Message: "The selected model cannot continue this conversation."}, http.StatusBadRequest},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -265,4 +266,19 @@ func TestForwardKiroNonStreamExceptionReturns400(t *testing.T) {
 	require.Nil(t, result)
 	require.Equal(t, http.StatusBadRequest, rec.Code)
 	require.Equal(t, kiroInputTooLongMessage, gjson.Get(rec.Body.String(), "error.message").String())
+}
+
+func TestKiroRefusalClassifiedAsBadRequestRefusal(t *testing.T) {
+	exc := &kiropkg.KiroUpstreamException{
+		Type:    kiropkg.KiroRefusalException,
+		Message: "The selected model cannot continue this conversation. Please select a different model.",
+		Payload: []byte(`{"message":"The selected model cannot continue this conversation. Please select a different model.","reason":"REFUSAL","category":"REASONING_EXTRACTION"}`),
+	}
+	resp := kiroUpstreamExceptionResponse(exc, nil)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	require.Equal(t, kiroErrorBadRequestRefusal, classifyKiroHTTPError(resp.StatusCode, string(body)).Category)
+	require.False(t, (&GatewayService{}).shouldFailoverUpstreamError(resp.StatusCode))
+	require.Equal(t, exc.Message, coalesceKiroErrorMessage(resp.StatusCode, extractUpstreamErrorMessage(body)))
 }
