@@ -3088,17 +3088,25 @@ func kiroDocumentFormat(mediaType string) string {
 //     整段对话从此空答。所以这些模型的历史思考直接丢弃，只回放正文和工具调用。
 //     与 41323e40f（4.6+ 不在 system prompt 写 <thinking_mode> 标签）同一思路：
 //     发给 4.6+ 的内容里不出现要求或复述推理过程的文本。
+//     正文里以 <thinking> 标签内联的推理同样要去掉，见 stripThinkingSegments。
 func buildAssistantMessageStruct(msg gjson.Result, modelID string, requestCtx *KiroRequestContext) KiroAssistantResponseMessage {
 	content := msg.Get("content")
 	var contentBuilder strings.Builder
 	var thinkingBuilder strings.Builder
 	var toolUses []KiroToolUse
+	dropThinking := isOutputConfigPathModel(modelID)
+	appendText := func(text string) {
+		if dropThinking {
+			text = stripThinkingSegments(text)
+		}
+		appendAssistantTextPart(text, &contentBuilder, &thinkingBuilder)
+	}
 
 	if content.IsArray() {
 		for _, part := range content.Array() {
 			switch part.Get("type").String() {
 			case "text":
-				appendAssistantTextPart(part.Get("text").String(), &contentBuilder, &thinkingBuilder)
+				appendText(part.Get("text").String())
 			case "thinking":
 				text := part.Get("thinking").String()
 				if text == "" {
@@ -3125,11 +3133,11 @@ func buildAssistantMessageStruct(msg gjson.Result, modelID string, requestCtx *K
 			}
 		}
 	} else {
-		appendAssistantTextPart(content.String(), &contentBuilder, &thinkingBuilder)
+		appendText(content.String())
 	}
 
 	finalContent := contentBuilder.String()
-	if thinkingText := thinkingBuilder.String(); thinkingText != "" && !isOutputConfigPathModel(modelID) {
+	if thinkingText := thinkingBuilder.String(); thinkingText != "" && !dropThinking {
 		if strings.TrimSpace(finalContent) != "" {
 			finalContent = thinkingStartTag + thinkingText + thinkingEndTag + "\n\n" + finalContent
 		} else {
@@ -3143,6 +3151,40 @@ func buildAssistantMessageStruct(msg gjson.Result, modelID string, requestCtx *K
 		Content:  finalContent,
 		ToolUses: toolUses,
 	}
+}
+
+// stripThinkingSegments 去掉正文里内联的 <thinking>…</thinking> 段及其后紧跟的空白，
+// 只用于 4.6+ 模型的历史回放。
+//
+// appendAssistantTextPart 要求结束标签后紧跟 "\n\n" 或到达正文末尾，这是为了不误伤
+// 正文里字面出现的标签。OpenAI 兼容入口不满足这个形状：apicompat 把 reasoning_content
+// 拼成 "<thinking>R</thinking>\n正文"，把 content 里的 thinking 分片拼成
+// "<thinking>R</thinking>正文"，严格解析认不出来，推理原文就留在 assistant 正文里，
+// Kiro 随即以 REASONING_EXTRACTION 拒答。这里放宽结束标签：开始标签仍按
+// findRealThinkingStartTag 跳过引号、代码块和引用里的字面标签，没有结束标签时保留原文。
+func stripThinkingSegments(text string) string {
+	var b strings.Builder
+	pos := 0
+	stripped := false
+	for {
+		start := findRealThinkingStartTag(text, pos)
+		if start == -1 {
+			break
+		}
+		rel := strings.Index(text[start+len(thinkingStartTag):], thinkingEndTag)
+		if rel == -1 {
+			break
+		}
+		_, _ = b.WriteString(text[pos:start])
+		pos = start + len(thinkingStartTag) + rel + len(thinkingEndTag)
+		pos = len(text) - len(strings.TrimLeft(text[pos:], " \t\r\n"))
+		stripped = true
+	}
+	if !stripped {
+		return text
+	}
+	_, _ = b.WriteString(text[pos:])
+	return b.String()
 }
 
 func appendAssistantTextPart(text string, contentBuilder, thinkingBuilder *strings.Builder) {
